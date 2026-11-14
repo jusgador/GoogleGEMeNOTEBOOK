@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Perguntar — Gemini Gems & Gemini Notebook
 // @namespace    local.ricardo.gemini-quick-search
-// @version      3.1.1
+// @version      3.2.0
 // @updateURL    https://raw.githubusercontent.com/jusgador/GoogleGEMeNOTEBOOK/master/gemini-quick-search.user.js
 // @downloadURL  https://raw.githubusercontent.com/jusgador/GoogleGEMeNOTEBOOK/master/gemini-quick-search.user.js
-// @description  Alt+G: escolha um Gem ou Notebook, digite a pergunta, Enter. O script abre o alvo, preenche o campo e envia. Seletores verificados no DOM real (ago/2026).
+// @description  Alt+G: escolha um Gem ou Notebook (ou nenhum: vai direto ao chat do Gemini), digite a pergunta, Enter. O script abre o alvo, preenche o campo e envia. Seletores verificados no DOM real (ago/2026).
 // @author       Ricardo
 // @match        https://gemini.google.com/*
 // @match        https://notebook.google.com/*
@@ -22,6 +22,10 @@
  * FLUXO (Alt+G em qualquer site):
  *   1. digite para filtrar seus Gems e Notebooks; Enter escolhe
  *   2. digite a pergunta; Enter envia (Backspace vazio volta; Esc fecha)
+ * SEM ALVO: se nenhum Gem/Notebook contém literalmente as palavras digitadas,
+ *   a 1ª linha vira "Perguntar ao Gemini: …" e Enter manda o texto direto ao chat
+ *   (gemini.google.com/app, nova conversa). Ctrl+Enter faz isso a qualquer momento.
+ *   Com o filtro vazio, a linha "Gemini — chat direto" leva à etapa da pergunta.
  * Em site de terceiros o alvo abre em aba nova; nos sites do Google, na própria aba.
  *
  * SELETORES VERIFICADOS por inspeção direta (Marionette, 15/08/2026):
@@ -31,7 +35,7 @@
  *             envio:  query-box button[type="submit"] (aria-label "Enviar";
  *                     fica disabled até o campo ter texto)
  *             escrita: setter nativo de value + InputEvent('input')  [testado ok]
- *   Gem       campo:  rich-textarea div[contenteditable="true"]
+ *   Gem/chat  campo:  rich-textarea div[contenteditable="true"]  (igual em /gem/{id} e /app)
  *             envio:  button[aria-label≈enviar/send] ("Enviar mensagem")
  *             escrita: document.execCommand('insertText')  [testado ok]
  *   Listas    gems:      a[href^=".../gem/{id}"] dentro de bot-list-row (/gems/view)
@@ -143,6 +147,10 @@
 
   const onGemPage = () => IS_GEMINI && /^\/gem\/[^/]+/.test(location.pathname);
   const onNotebookPage = () => IS_NOTEBOOK && /^\/notebook\/[^/]+/.test(location.pathname);
+  const onChatPage = () => IS_GEMINI && /^(\/u\/\d+)?\/app(\/|$)/.test(location.pathname);
+
+  /** Alvo sintético (não vai para o índice): conversa nova no chat do Gemini. */
+  const CHAT = { kind: 'chat', url: 'https://gemini.google.com/app', title: 'Gemini' };
 
   // --------------------------------------------------------------------- índice
 
@@ -226,7 +234,7 @@
       const n = document.querySelector('query-box textarea');
       return n && visible(n) && !n.disabled ? { node: n, site: 'notebook' } : null;
     }
-    if (onGemPage()) {
+    if (onGemPage() || onChatPage()) {
       const n = document.querySelector('rich-textarea div[contenteditable="true"]');
       return n && visible(n) ? { node: n, site: 'gem' } : null;
     }
@@ -301,21 +309,35 @@
    * em outro lugar da página (balão da conversa). Só esvaziar não basta:
    * no carregamento a frio o app pode re-inicializar o editor e apagar o texto.
    */
-  function sentConfirmed(c, snippet, hrefBefore) {
+  function sentConfirmed(c, snippet, before) {
     const cur = findComposerHere() || c;
     if (composerHas(cur, snippet)) return false;
-    if (location.href !== hrefBefore) return true;
-    return collapse(document.body.innerText).indexOf(snippet) >= 0;
+    return geminiSent(c, before) || collapse(document.body.innerText).indexOf(snippet) >= 0;
+  }
+
+  // Gemini (/app e Gems): balões do usuário são <user-query>; durante a resposta
+  // aparece "Parar resposta". Em /app a URL nem sempre muda logo após o envio e o
+  // balão pode não estar no innerText — sem estes sinais o script reenviava.
+  const userQueryCount = () => document.querySelectorAll('user-query').length;
+  const stopButtonVisible = () => [...document.querySelectorAll('button[aria-label]')]
+    .some((b) => visible(b) && /parar resposta|stop (response|generating)/i.test(b.getAttribute('aria-label')));
+
+  function geminiSent(c, before) {
+    if (location.href !== before.href) return true;
+    if (c.site !== 'gem') return false;
+    return userQueryCount() > before.queries || stopButtonVisible();
   }
 
   async function askHere(prompt) {
     const snippet = collapse(prompt).slice(0, 25);
     let c = await waitComposerStable(700);
     if (!c) { toast('Não achei o campo de pergunta nesta página.'); return false; }
-    const hrefBefore = location.href;
+    const before = { href: location.href, queries: userQueryCount() };
 
     for (let attempt = 1; attempt <= 5; attempt++) {
       c = findComposerHere() || c;
+      // nunca reescrever/reenviar se já há sinal de que a pergunta saiu
+      if (attempt > 1 && geminiSent(c, before)) { LOG('tentativa', attempt, ': envio já ocorreu'); return true; }
 
       // 1) escrever (ou reescrever, se o app apagou o texto ao inicializar)
       if (!composerHas(c, snippet)) {
@@ -330,10 +352,10 @@
       if (btn) btn.click(); else { LOG('sem botão de envio habilitado; usando Enter'); pressEnter(c.node); }
 
       // 3) confirmar; no carregamento a frio o primeiro clique costuma ser ignorado
-      if (await waitFor(() => sentConfirmed(c, snippet, hrefBefore), 2500, 150)) return true;
+      if (await waitFor(() => sentConfirmed(c, snippet, before), 2500, 150)) return true;
       LOG('tentativa', attempt, ': envio não confirmado; repetindo');
       if (composerHas(findComposerHere() || c, snippet)) pressEnter((findComposerHere() || c).node);
-      if (await waitFor(() => sentConfirmed(c, snippet, hrefBefore), 1500, 150)) return true;
+      if (await waitFor(() => sentConfirmed(c, snippet, before), 1500, 150)) return true;
     }
     toast('Não consegui confirmar o envio — veja o console.');
     LOG('envio não confirmado após 5 tentativas', c);
@@ -500,36 +522,40 @@
       return;
     }
 
-    ui.input.placeholder = 'Escolha um Gem ou Notebook…';
-    ui.hint.textContent = '↑↓ navega · Enter escolhe · Esc fecha';
+    ui.input.placeholder = 'Escolha um Gem ou Notebook — ou digite a pergunta para o Gemini…';
+    ui.hint.textContent = '↑↓ navega · Enter escolhe · Ctrl+Enter pergunta direto ao Gemini · Esc fecha';
 
+    const terms = norm(q).trim().split(/\s+/).filter(Boolean);
     const scored = [];
+    let literal = false; // algum alvo contém todas as palavras digitadas, sem aproximação
     for (const it of state.items) {
-      const s = score(q, it.title + ' ' + (it.subtitle || ''));
-      if (s >= 0) scored.push({ it, s });
+      const text = it.title + ' ' + (it.subtitle || '');
+      const s = score(q, text);
+      if (s < 0) continue;
+      scored.push({ it, s });
+      if (terms.length && terms.every((t) => norm(text).indexOf(t) >= 0)) literal = true;
     }
     scored.sort((a, b) => b.s - a.s);
     state.filtered = scored.slice(0, 100).map((x) => x.it);
+    // linha do chat direto: a busca aproximada casa quase qualquer texto, então ela
+    // só cede o topo quando algum alvo contém literalmente todas as palavras digitadas
+    const q1 = collapse(q);
+    const chatRow = q1
+      ? Object.assign({}, CHAT, { direct: q1, title: 'Perguntar ao Gemini: “' + q1 + '”', subtitle: 'chat direto, sem Gem nem Notebook' })
+      : Object.assign({}, CHAT, { title: 'Gemini — chat direto', subtitle: 'nova conversa, sem Gem nem Notebook' });
+    if (literal) state.filtered.push(chatRow); else state.filtered.unshift(chatRow);
     if (state.sel >= state.filtered.length) state.sel = 0;
-
-    if (!state.filtered.length) {
-      ui.list.appendChild(el('div', {
-        className: 'empty',
-        textContent: state.items.length
-          ? 'Nada corresponde à busca.'
-          : 'Índice vazio. Abra uma vez gemini.google.com/gems/view e notebook.google.com — os alvos são indexados automaticamente.',
-      }));
-      return;
-    }
 
     state.filtered.forEach((it, i) => {
       const row = el('div', { className: 'row' + (i === state.sel ? ' sel' : '') });
       const main = el('div', { className: 'main' });
       const title = el('div', { className: 'title' });
-      title.appendChild(highlight(it.title, q));
+      if (it.kind === 'chat') title.textContent = it.title;
+      else title.appendChild(highlight(it.title, q));
       main.appendChild(title);
       if (it.subtitle) main.appendChild(el('div', { className: 'sub', textContent: it.subtitle }));
-      row.append(main, el('div', { className: 'kind', textContent: it.kind === 'gem' ? 'GEM' : 'NOTEBOOK' }));
+      const kind = it.kind === 'gem' ? 'GEM' : it.kind === 'chat' ? 'GEMINI' : 'NOTEBOOK';
+      row.append(main, el('div', { className: 'kind', textContent: kind }));
       row.addEventListener('click', () => choose(i));
       row.addEventListener('mousemove', () => {
         if (state.sel === i) return;
@@ -539,6 +565,13 @@
       });
       ui.list.appendChild(row);
     });
+
+    if (!state.items.length) {
+      ui.list.appendChild(el('div', {
+        className: 'empty',
+        textContent: 'Índice vazio. Abra uma vez gemini.google.com/gems/view e notebook.google.com — os alvos são indexados automaticamente.',
+      }));
+    }
   }
 
   function move(delta) {
@@ -560,6 +593,7 @@
     }
     const it = state.filtered[typeof index === 'number' ? index : state.sel];
     if (!it) return;
+    if (it.kind === 'chat' && it.direct) { askGeminiDirect(it.direct); return; }
     state.target = it;
     state.stage = 'prompt';
     ui.input.value = '';
@@ -567,9 +601,20 @@
     ui.input.focus();
   }
 
+  function askGeminiDirect(prompt) {
+    close();
+    launch(CHAT, prompt);
+  }
+
   function onKey(e) {
     if (state.capture) return;
     if (e.key === 'Escape') { e.preventDefault(); close(); return; }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && state.stage === 'target') {
+      e.preventDefault();
+      const prompt = collapse(ui.input.value);
+      if (prompt) askGeminiDirect(prompt);
+      return;
+    }
     if (e.key === 'Enter') { e.preventDefault(); choose(); return; }
     if (state.stage === 'prompt') {
       if (e.key === 'Backspace' && !ui.input.value) {
