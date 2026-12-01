@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Perguntar — Gemini Gems & Gemini Notebook
 // @namespace    local.ricardo.gemini-quick-search
-// @version      3.2.0
+// @version      4.0.0
 // @updateURL    https://raw.githubusercontent.com/jusgador/GoogleGEMeNOTEBOOK/master/gemini-quick-search.user.js
 // @downloadURL  https://raw.githubusercontent.com/jusgador/GoogleGEMeNOTEBOOK/master/gemini-quick-search.user.js
-// @description  Alt+G: escolha um Gem ou Notebook (ou nenhum: vai direto ao chat do Gemini), digite a pergunta, Enter. O script abre o alvo, preenche o campo e envia. Seletores verificados no DOM real (ago/2026).
+// @description  Alt+G: escolha uma Habilidade do Gemini ou um Notebook (ou nenhum: vai direto ao chat do Gemini), digite a pergunta, Enter. O script abre o alvo, menciona a habilidade com @, preenche o campo e envia. Seletores verificados no DOM real (dez/2026).
 // @author       Ricardo
 // @match        https://gemini.google.com/*
 // @match        https://notebook.google.com/*
@@ -20,28 +20,43 @@
 
 /*
  * FLUXO (Alt+G em qualquer site):
- *   1. digite para filtrar seus Gems e Notebooks; Enter escolhe
+ *   1. digite para filtrar suas Habilidades e Notebooks; Enter escolhe
  *   2. digite a pergunta; Enter envia (Backspace vazio volta; Esc fecha)
- * SEM ALVO: se nenhum Gem/Notebook contém literalmente as palavras digitadas,
+ * SEM ALVO: se nenhuma Habilidade/Notebook contém literalmente as palavras digitadas,
  *   a 1ª linha vira "Perguntar ao Gemini: …" e Enter manda o texto direto ao chat
  *   (gemini.google.com/app, nova conversa). Ctrl+Enter faz isso a qualquer momento.
  *   Com o filtro vazio, a linha "Gemini — chat direto" leva à etapa da pergunta.
  * Em site de terceiros o alvo abre em aba nova; nos sites do Google, na própria aba.
  *
- * SELETORES VERIFICADOS por inspeção direta (Marionette, 15/08/2026):
+ * GEMS → HABILIDADES (17/11/2026): os Gems viraram Habilidades (skills), sem página
+ * própria — /gem/{id} agora redireciona para /customize/skills. A habilidade é usada
+ * num chat comum (/app) mencionando-a com @ (o "/" antigo só mostra um aviso).
+ * Só as habilidades INSTALADAS aparecem no menu @; as migradas dos Gems chegam como
+ * "Precisa de análise" e precisam ser revisadas e instaladas em Personalizar › Habilidades.
+ *
+ * SELETORES VERIFICADOS por inspeção direta (Marionette 15/08/2026; firefox-agente 01/12/2026):
  *   Notebook  campo:  query-box textarea            (aria-label "Caixa de consulta")
  *             CUIDADO: existe outro textarea parecido dentro de
  *             source-discovery-query-box ("Pesquise novas fontes na web") — não usar.
  *             envio:  query-box button[type="submit"] (aria-label "Enviar";
  *                     fica disabled até o campo ter texto)
  *             escrita: setter nativo de value + InputEvent('input')  [testado ok]
- *   Gem/chat  campo:  rich-textarea div[contenteditable="true"]  (igual em /gem/{id} e /app)
- *             envio:  button[aria-label≈enviar/send] ("Enviar mensagem")
+ *   Gemini    campo:  rich-textarea div[contenteditable="true"]  (/app)
+ *             envio:  button[aria-label="Enviar mensagem"] — CUIDADO: o item de menu
+ *                     "Enviar arquivos…" (role=menuitem) também casa com /enviar/
  *             escrita: document.execCommand('insertText')  [testado ok]
- *   Listas    gems:      a[href^=".../gem/{id}"] dentro de bot-list-row (/gems/view)
+ *   Habilidade  digitar "@" e depois o nome (execCommand) abre o menu de menções:
+ *             button.at-mentions-v2-item, aria-label "nome, descrição"
+ *             (indisponíveis têm a classe at-mentions-v2-item--disabled); .click()
+ *             cria o chip [data-at-mention-chip][data-doc-chip-title="nome"]
+ *             (data-mention-tool-name="migrated-gem-{id}" nos que vieram de Gems).
+ *             A pergunta vai NO CURSOR depois do chip (selecionar tudo apagaria o chip).
+ *   Listas    habilidades: /customize/skills, section.category-section cujo h2 é
+ *                "Instalado (n)" → customize-card button.card-primary-action
+ *                (aria-label "nome, descrição[, Precisa de análise]")
  *             notebooks: project-button > a[href=".../notebook/{uuid}"]
- *   A indexação aceita SÓ URLs nesses formatos exatos — links de conversas
- *   (/gem/{id}/{conversa}) e texto solto ficam de fora (era a origem do lixo).
+ *   A indexação aceita SÓ URLs de notebook no formato exato — links de conversas
+ *   e texto solto ficam de fora (era a origem do lixo).
  *
  * CARREGAMENTO A FRIO (aba nova): o campo aparece antes de o app terminar de
  * inicializar; o primeiro clique em "Enviar" é ignorado (ou o editor apaga o
@@ -142,12 +157,11 @@
   const IS_NOTEBOOK = HOST === 'notebook.google.com' || HOST === 'notebooklm.google.com';
   const ON_APP = IS_GEMINI || IS_NOTEBOOK;
 
-  const GEM_URL = /^https:\/\/gemini\.google\.com\/gem\/[A-Za-z0-9_-]+$/;
   const NOTEBOOK_URL = /^https:\/\/(notebook|notebooklm)\.google\.com\/notebook\/[A-Za-z0-9-]+$/;
 
-  const onGemPage = () => IS_GEMINI && /^\/gem\/[^/]+/.test(location.pathname);
   const onNotebookPage = () => IS_NOTEBOOK && /^\/notebook\/[^/]+/.test(location.pathname);
   const onChatPage = () => IS_GEMINI && /^(\/u\/\d+)?\/app(\/|$)/.test(location.pathname);
+  const onSkillsPage = () => IS_GEMINI && /^(\/u\/\d+)?\/customize\/skills/.test(location.pathname);
 
   /** Alvo sintético (não vai para o índice): conversa nova no chat do Gemini. */
   const CHAT = { kind: 'chat', url: 'https://gemini.google.com/app', title: 'Gemini' };
@@ -162,10 +176,16 @@
     return { title: (lines[0] || '').slice(0, 120), subtitle: lines.slice(1).join(' · ').slice(0, 140) };
   }
 
+  // Habilidade: chave = nome (o mesmo que aparece no menu @); destino = chat novo.
+  // Entradas 'gem' (versões até 3.x) não passam mais: /gem/{id} não abre mais o Gem.
   const validEntry = (e) =>
     e && e.title && e.title.length >= 2 && e.title.length <= 120 &&
     !/[{};]|cls-|stroke|var\(/.test(e.title) &&
-    (e.kind === 'gem' ? GEM_URL.test(e.url) : NOTEBOOK_URL.test(e.url));
+    (e.kind === 'skill'
+      ? e.name === e.title && !/[\n@]/.test(e.name) && e.url === CHAT.url
+      : e.kind === 'notebook' && NOTEBOOK_URL.test(e.url));
+
+  const keyOf = (e) => (e.kind === 'skill' ? 'skill:' + norm(e.name) : e.url);
 
   function loadIndex() {
     const idx = store.get('targets', {});
@@ -177,7 +197,7 @@
     }
     if (dropped) {
       store.set('targets', clean);
-      LOG('limpeza do índice: removidas', dropped, 'entradas inválidas');
+      LOG('limpeza do índice: removidas', dropped, 'entradas inválidas ou de Gems');
     }
     return clean;
   }
@@ -190,24 +210,58 @@
     let added = 0;
     for (const e of entries) {
       if (!validEntry(e)) continue;
-      if (!idx[e.url]) added++;
-      idx[e.url] = Object.assign({}, idx[e.url], e, { seen: Date.now() });
+      const k = keyOf(e);
+      if (!idx[k]) added++;
+      idx[k] = Object.assign({}, idx[k], e, { seen: Date.now() });
     }
     if (entries.length) store.set('targets', idx);
     return added;
   }
 
+  /** A lista de instaladas é completa: tira do índice as habilidades que saíram dela. */
+  function replaceSkills(skills) {
+    const idx = loadIndex();
+    const keep = new Set(skills.filter(validEntry).map(keyOf));
+    let removed = 0;
+    for (const [k, v] of Object.entries(idx)) {
+      if (v.kind === 'skill' && !keep.has(k)) { delete idx[k]; removed++; }
+    }
+    if (removed) { store.set('targets', idx); LOG('índice: -' + removed, 'habilidade(s) não instalada(s)'); }
+    return mergeTargets(skills);
+  }
+
+  const SKILL_REVIEW = /(^|,\s*)(precisa de análise|needs review)\.?$/i;
+
+  function parseSkillLabel(label) {
+    const parts = collapse(label).split(', ');
+    const name = collapse(parts.shift());
+    if (!name) return null;
+    const subtitle = parts.join(', ').replace(SKILL_REVIEW, '').slice(0, 140);
+    return { kind: 'skill', name, title: name, subtitle, url: CHAT.url };
+  }
+
+  /**
+   * Habilidades instaladas (só elas aparecem no menu @), lidas em /customize/skills.
+   * Devolve null quando a seção "Instalado" não está na página (fora dela ou ainda carregando).
+   */
+  function collectSkills() {
+    if (!onSkillsPage()) return null;
+    for (const sec of document.querySelectorAll('section.category-section')) {
+      const h = sec.querySelector('h2');
+      if (!h || !/^(instalad|installed)/i.test(collapse(h.textContent))) continue;
+      const out = [];
+      for (const b of sec.querySelectorAll('customize-card button.card-primary-action[aria-label]')) {
+        const s = parseSkillLabel(b.getAttribute('aria-label'));
+        if (s) out.push(s);
+      }
+      return out;
+    }
+    return null;
+  }
+
   /** Coleta apenas das fontes confiáveis; formatos verificados no DOM real. */
   function collectTargets() {
     const out = [];
-    if (IS_GEMINI) {
-      for (const a of document.querySelectorAll('a[href*="/gem/"]')) {
-        const url = (a.href || '').split('?')[0];
-        if (!GEM_URL.test(url)) continue; // exclui /gem/{id}/{conversa}
-        const { title, subtitle } = titleFromLines(a.innerText);
-        out.push({ kind: 'gem', url, title, subtitle });
-      }
-    }
     if (IS_NOTEBOOK) {
       for (const a of document.querySelectorAll('a[href*="/notebook/"]')) {
         const url = (a.href || '').split('?')[0];
@@ -222,7 +276,9 @@
   }
 
   function autoIndex() {
-    const added = mergeTargets(collectTargets());
+    let added = mergeTargets(collectTargets());
+    const skills = collectSkills();
+    if (skills) added += replaceSkills(skills);
     if (added) LOG('índice: +' + added, '(total', targetsList().length + ')');
     return added;
   }
@@ -234,9 +290,9 @@
       const n = document.querySelector('query-box textarea');
       return n && visible(n) && !n.disabled ? { node: n, site: 'notebook' } : null;
     }
-    if (onGemPage() || onChatPage()) {
+    if (onChatPage()) {
       const n = document.querySelector('rich-textarea div[contenteditable="true"]');
-      return n && visible(n) ? { node: n, site: 'gem' } : null;
+      return n && visible(n) ? { node: n, site: 'gemini' } : null;
     }
     return null;
   }
@@ -249,21 +305,66 @@
     return node.value.indexOf(text.slice(0, 15)) >= 0;
   }
 
-  function fillGem(node, text) {
+  /** Seleção: tudo (substitui o conteúdo) ou cursor no fim do último parágrafo (mantém o chip). */
+  function placeCaret(node, all) {
     node.focus();
     const range = document.createRange();
-    range.selectNodeContents(node);
+    if (all) range.selectNodeContents(node);
+    else {
+      const ps = node.querySelectorAll('p');
+      range.selectNodeContents(ps.length ? ps[ps.length - 1] : node);
+      range.collapse(false);
+    }
     const sel = getSelection();
     sel.removeAllRanges();
     sel.addRange(range);
+  }
+
+  /** keepChip: escreve no fim, depois do chip da habilidade, em vez de substituir tudo. */
+  function fillGemini(node, text, keepChip) {
+    const probe = collapse(text).slice(0, 15);
+    placeCaret(node, !keepChip);
     document.execCommand('insertText', false, text);
-    if (collapse(node.textContent).indexOf(text.slice(0, 15)) >= 0) return true;
+    if (collapse(node.textContent).indexOf(probe) >= 0) return true;
     // reserva: colagem sintética (componentes tratam paste explicitamente)
+    placeCaret(node, !keepChip);
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
     node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-    return collapse(node.textContent).indexOf(text.slice(0, 15)) >= 0;
+    return collapse(node.textContent).indexOf(probe) >= 0;
   }
+
+  function clearGemini(node) {
+    placeCaret(node, true);
+    document.execCommand('delete');
+  }
+
+  // ---- habilidades: menção @nome no campo do chat
+  const mentionItems = () => [...document.querySelectorAll('button.at-mentions-v2-item')]
+    .filter((b) => visible(b) && !/at-mentions-v2-item--disabled/.test(b.className));
+  const mentionName = (b) => collapse((b.getAttribute('aria-label') || '').split(', ')[0]);
+  const skillChip = (node, name) => [...node.querySelectorAll('[data-at-mention-chip]')]
+    .find((n) => norm(collapse(n.getAttribute('data-doc-chip-title') || n.textContent)) === norm(name));
+
+  /** Limpa o campo, digita "@nome" e escolhe a habilidade no menu de menções. */
+  async function attachSkill(c, name) {
+    if (skillChip(c.node, name)) return true;
+    clearGemini(c.node);
+    await sleep(200);
+    document.execCommand('insertText', false, '@');
+    await sleep(400);
+    document.execCommand('insertText', false, name);
+    // o menu filtra pelo texto; o app às vezes já converte em chip sozinho
+    const hit = await waitFor(() => skillChip(c.node, name) ||
+      mentionItems().find((b) => norm(mentionName(b)) === norm(name)), 6000, 200);
+    if (hit && hit.matches('button')) hit.click();
+    if (await waitFor(() => skillChip(c.node, name), 3000, 150)) return true;
+    LOG('habilidade não encontrada no menu @:', name, '| itens:', mentionItems().map(mentionName));
+    clearGemini(c.node);
+    return false;
+  }
+
+  const SEND_LABEL = /^(enviar( mensagem)?|send( message)?)$/i;
 
   function findSendButton(site) {
     if (site === 'notebook') {
@@ -273,7 +374,9 @@
     for (const b of document.querySelectorAll('button[aria-label]')) {
       if (!visible(b) || b.disabled) continue;
       if (b.getAttribute('aria-disabled') === 'true') continue;
-      if (/enviar|send/i.test(b.getAttribute('aria-label'))) return b;
+      // "Enviar arquivos…" é item do menu de anexos e fica "visível" mesmo fechado
+      if (b.getAttribute('role') === 'menuitem' || b.closest('[role="menu"]')) continue;
+      if (SEND_LABEL.test(collapse(b.getAttribute('aria-label')))) return b;
     }
     return null;
   }
@@ -315,7 +418,7 @@
     return geminiSent(c, before) || collapse(document.body.innerText).indexOf(snippet) >= 0;
   }
 
-  // Gemini (/app e Gems): balões do usuário são <user-query>; durante a resposta
+  // Gemini (/app): balões do usuário são <user-query>; durante a resposta
   // aparece "Parar resposta". Em /app a URL nem sempre muda logo após o envio e o
   // balão pode não estar no innerText — sem estes sinais o script reenviava.
   const userQueryCount = () => document.querySelectorAll('user-query').length;
@@ -324,15 +427,18 @@
 
   function geminiSent(c, before) {
     if (location.href !== before.href) return true;
-    if (c.site !== 'gem') return false;
+    if (c.site !== 'gemini') return false;
     return userQueryCount() > before.queries || stopButtonVisible();
   }
 
-  async function askHere(prompt) {
+  /** skill: nome da habilidade a mencionar com @ antes da pergunta (só no chat do Gemini). */
+  async function askHere(prompt, skill) {
     const snippet = collapse(prompt).slice(0, 25);
     let c = await waitComposerStable(700);
     if (!c) { toast('Não achei o campo de pergunta nesta página.'); return false; }
+    if (skill && c.site !== 'gemini') skill = null;
     const before = { href: location.href, queries: userQueryCount() };
+    const ready = () => composerHas(c, snippet) && (!skill || !!skillChip(c.node, skill));
 
     for (let attempt = 1; attempt <= 5; attempt++) {
       c = findComposerHere() || c;
@@ -340,11 +446,23 @@
       if (attempt > 1 && geminiSent(c, before)) { LOG('tentativa', attempt, ': envio já ocorreu'); return true; }
 
       // 1) escrever (ou reescrever, se o app apagou o texto ao inicializar)
-      if (!composerHas(c, snippet)) {
-        const ok = c.site === 'notebook' ? fillNotebook(c.node, prompt) : fillGem(c.node, prompt);
+      if (!ready()) {
+        let ok;
+        if (skill) {
+          // sem o chip a pergunta iria sem a habilidade: melhor não enviar
+          if (!(await attachSkill(c, skill))) {
+            toast('A habilidade "' + skill + '" não apareceu no menu @ — confira se está instalada em Personalizar › Habilidades.');
+            return false;
+          }
+          c = findComposerHere() || c;
+          ok = composerHas(c, snippet) || fillGemini(c.node, prompt, true);
+        } else {
+          ok = c.site === 'notebook' ? fillNotebook(c.node, prompt) : fillGemini(c.node, prompt, false);
+        }
         if (!ok) { toast('Não consegui escrever no campo — veja o console.'); LOG('preenchimento falhou', c); return false; }
         await sleep(350 + attempt * 250);
-        if (!composerHas(c, snippet)) { LOG('tentativa', attempt, ': texto apagado pelo app; reescrevendo'); continue; }
+        c = findComposerHere() || c;
+        if (!ready()) { LOG('tentativa', attempt, ': texto ou habilidade apagados pelo app; reescrevendo'); continue; }
       }
 
       // 2) enviar
@@ -374,7 +492,8 @@
   }
 
   function launch(target, prompt) {
-    store.set('pending', { url: target.url, title: target.title, prompt, ts: Date.now() });
+    const skill = target.kind === 'skill' ? target.name : null;
+    store.set('pending', { url: target.url, title: target.title, skill, prompt, ts: Date.now() });
     if (!ON_APP) {
       try { GM_openInTab(target.url, { active: true, insert: true }); }
       catch (_) { window.open(target.url, '_blank'); }
@@ -394,8 +513,8 @@
     ticking = true;
     store.set('pending', null);
     try {
-      toast('Perguntando em: ' + p.title);
-      await askHere(p.prompt);
+      toast(p.skill ? 'Perguntando com a habilidade @' + p.skill : 'Perguntando em: ' + p.title);
+      await askHere(p.prompt, p.skill);
     } finally { ticking = false; }
   }
 
@@ -522,7 +641,7 @@
       return;
     }
 
-    ui.input.placeholder = 'Escolha um Gem ou Notebook — ou digite a pergunta para o Gemini…';
+    ui.input.placeholder = 'Escolha uma Habilidade ou Notebook — ou digite a pergunta para o Gemini…';
     ui.hint.textContent = '↑↓ navega · Enter escolhe · Ctrl+Enter pergunta direto ao Gemini · Esc fecha';
 
     const terms = norm(q).trim().split(/\s+/).filter(Boolean);
@@ -541,8 +660,8 @@
     // só cede o topo quando algum alvo contém literalmente todas as palavras digitadas
     const q1 = collapse(q);
     const chatRow = q1
-      ? Object.assign({}, CHAT, { direct: q1, title: 'Perguntar ao Gemini: “' + q1 + '”', subtitle: 'chat direto, sem Gem nem Notebook' })
-      : Object.assign({}, CHAT, { title: 'Gemini — chat direto', subtitle: 'nova conversa, sem Gem nem Notebook' });
+      ? Object.assign({}, CHAT, { direct: q1, title: 'Perguntar ao Gemini: “' + q1 + '”', subtitle: 'chat direto, sem Habilidade nem Notebook' })
+      : Object.assign({}, CHAT, { title: 'Gemini — chat direto', subtitle: 'nova conversa, sem Habilidade nem Notebook' });
     if (literal) state.filtered.push(chatRow); else state.filtered.unshift(chatRow);
     if (state.sel >= state.filtered.length) state.sel = 0;
 
@@ -554,7 +673,7 @@
       else title.appendChild(highlight(it.title, q));
       main.appendChild(title);
       if (it.subtitle) main.appendChild(el('div', { className: 'sub', textContent: it.subtitle }));
-      const kind = it.kind === 'gem' ? 'GEM' : it.kind === 'chat' ? 'GEMINI' : 'NOTEBOOK';
+      const kind = it.kind === 'skill' ? 'HABILIDADE' : it.kind === 'chat' ? 'GEMINI' : 'NOTEBOOK';
       row.append(main, el('div', { className: 'kind', textContent: kind }));
       row.addEventListener('click', () => choose(i));
       row.addEventListener('mousemove', () => {
@@ -569,7 +688,12 @@
     if (!state.items.length) {
       ui.list.appendChild(el('div', {
         className: 'empty',
-        textContent: 'Índice vazio. Abra uma vez gemini.google.com/gems/view e notebook.google.com — os alvos são indexados automaticamente.',
+        textContent: 'Índice vazio. Abra uma vez gemini.google.com/customize/skills e notebook.google.com — os alvos são indexados automaticamente.',
+      }));
+    } else if (!q1 && !state.items.some((it) => it.kind === 'skill')) {
+      ui.list.appendChild(el('div', {
+        className: 'empty',
+        textContent: 'Nenhuma Habilidade no índice (os Gems viraram Habilidades). Abra uma vez gemini.google.com/customize/skills — entram só as instaladas.',
       }));
     }
   }
@@ -674,6 +798,7 @@
       if (location.href === lastHref) return;
       lastHref = location.href;
       setTimeout(() => { autoIndex(); tick(); }, 900);
+      setTimeout(autoIndex, 3500); // a lista de habilidades carrega depois da rota
     };
     for (const m of ['pushState', 'replaceState']) {
       const orig = history[m];
@@ -687,12 +812,13 @@
 
     setTimeout(async () => {
       autoIndex();
-      // ?prompt= / ?q= : pergunta direto na página atual (palavra-chave do Firefox)
+      // ?prompt= / ?q= : pergunta direto na página atual (palavra-chave do Firefox);
+      // &skill=nome menciona a habilidade antes (só em gemini.google.com/app)
       const params = new URLSearchParams(location.search);
       const urlPrompt = params.get('prompt') || params.get('q');
       if (urlPrompt) {
         history.replaceState(history.state, '', location.origin + location.pathname);
-        await askHere(urlPrompt);
+        await askHere(urlPrompt, params.get('skill'));
         return;
       }
       tick();
@@ -714,7 +840,7 @@
       LOG('host:', HOST, '| app:', ON_APP, '| atalho:', hotkeyLabel(hotkey));
       LOG('alvos:', targetsList());
       if (!ON_APP) return;
-      LOG('coleta ao vivo:', collectTargets());
+      LOG('coleta ao vivo:', collectTargets(), '| habilidades instaladas:', collectSkills());
       LOG('campo aqui:', findComposerHere());
       LOG('pendente:', getPending());
     });
